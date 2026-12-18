@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: wadi4k-panel
+    env: python
+    buildCommand: ""
+    startCommand: python3 server.py
+    envVars:
+      - key: ADMIN_TOKEN
+        sync: false
