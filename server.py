@@ -76,12 +76,12 @@ async function load(){try{
    — ${x.server_name||''} — ينتهي: ${x.expires_at||'—'}
    <button class="del" onclick="delCustomer(${x.id})">حذف</button></li>`).join('');
 }catch(e){$('msg').textContent='خطأ: '+e.message}}
-async function addServer(){await api('/api/servers',{method:'POST',body:JSON.stringify({name:$('sname').value,url:$('surl').value})});load()}
-async function delServer(id){await api('/api/servers/'+id,{method:'DELETE'});load()}
-async function addCustomer(){await api('/api/customers',{method:'POST',body:JSON.stringify({
+async function addServer(){try{await api('/api/servers',{method:'POST',body:JSON.stringify({name:$('sname').value,url:$('surl').value})});$('msg').textContent='تزاد السيرفر ✓';load()}catch(e){alert('خطأ: '+e.message)}}
+async function delServer(id){if(!confirm('متأكد تحذف؟'))return;try{await api('/api/servers/'+id,{method:'DELETE'});load()}catch(e){alert('خطأ: '+e.message)}}
+async function addCustomer(){try{await api('/api/customers',{method:'POST',body:JSON.stringify({
  name:$('cname').value,device_address:$('caddr').value,device_key:$('ckey').value,
- server_id:+$('cserver').value,username:$('cuser').value,password:$('cpass').value,expires_at:$('cexp').value})});load()}
-async function delCustomer(id){await api('/api/customers/'+id,{method:'DELETE'});load()}
+ server_id:+$('cserver').value,username:$('cuser').value,password:$('cpass').value,expires_at:$('cexp').value})});$('msg').textContent='تزاد الاشتراك ✓';load()}catch(e){alert('خطأ: '+e.message)}}
+async function delCustomer(id){if(!confirm('متأكد تحذف الاشتراك؟'))return;try{await api('/api/customers/'+id,{method:'DELETE'});$('msg').textContent='تحذف ✓';load()}catch(e){alert('خطأ: '+e.message)}}
 async function testActivate(){const r=await fetch('/api/activate',{method:'POST',headers:{'Content-Type':'application/json'},
  body:JSON.stringify({device_address:$('taddr').value,device_key:$('tkey').value})});
  $('tout').textContent=JSON.stringify(await r.json(),null,2)}
@@ -189,6 +189,9 @@ class Handler(BaseHTTPRequestHandler):
                                             "expires_at": row["expires_at"]})
             return self.send_json(200, {"ok": True, "playlist": {
                 "type": "xtream",
+                "name": row["name"],
+                "customer_name": row["name"],
+                "playlist_name": row["name"],
                 "server_name": row["server_name"],
                 "server": row["server_url"],
                 "username": row["username"],
@@ -226,7 +229,13 @@ class Handler(BaseHTTPRequestHandler):
                      str(data.get("expires_at") or "") or None))
                 conn.commit()
             except sqlite3.IntegrityError:
-                return self.send_json(409, {"error": "device address already exists"})
+                conn.execute(
+                    """UPDATE customers SET name=?,device_key=?,server_id=?,username=?,password=?,expires_at=?,active=1
+                       WHERE device_address=?""",
+                    (name, key, int(data["server_id"]), username, password,
+                     str(data.get("expires_at") or "") or None, address))
+                conn.commit()
+                return self.send_json(200, {"ok": True, "updated": True})
             return self.send_json(201, {"ok": True, "id": cur.lastrowid})
 
         return self.send_json(404, {"error": "not found"})
