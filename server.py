@@ -14,6 +14,12 @@ Two ways in, both hiding the server link from the customer:
 
 No third-party dependencies: Python 3 standard library + SQLite.
 Set ADMIN_TOKEN in the environment before any real deployment.
+
+App updates: GET /api/app-version (public, no token) returns the
+latest published app version from environment variables, set by
+the owner in Railway: APP_LATEST_VERSION (e.g. 3.6),
+APP_LATEST_CODE (e.g. 137), APP_APK_URL (https APK download link),
+optional APP_UPDATE_NOTES. Unset/invalid -> 404 not configured.
 """
 import json
 import os
@@ -365,6 +371,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             return self.send_json(200, {"ok": True, "service": "wadi4k-panel"})
+        if path == "/api/app-version":
+            # Public update manifest read by the app's
+            # تحديث الآن card. Owner sets the env vars in Railway
+            # when publishing a new APK; nothing is hardcoded.
+            version = os.environ.get("APP_LATEST_VERSION", "").strip()
+            apk_url = os.environ.get("APP_APK_URL", "").strip()
+            try:
+                code = int(os.environ.get("APP_LATEST_CODE", "0"))
+            except ValueError:
+                code = 0
+            if not version or code <= 0 or not apk_url.startswith("https://"):
+                return self.send_json(404, {"ok": False,
+                                            "error": "no update published"})
+            return self.send_json(200, {
+                "ok": True,
+                "versionName": version,
+                "versionCode": code,
+                "apkUrl": apk_url,
+                "notes": os.environ.get("APP_UPDATE_NOTES", "").strip(),
+            })
         if not self.is_admin():
             return self.send_json(401, {"error": "unauthorized"})
         conn = db()
