@@ -20,9 +20,34 @@ latest published app version from environment variables, set by
 the owner in Railway: APP_LATEST_VERSION (e.g. 3.6),
 APP_LATEST_CODE (e.g. 137), APP_APK_URL (https APK download link),
 optional APP_UPDATE_NOTES. Unset/invalid -> 404 not configured.
+
+Hardening:
+- Per-IP in-memory rate limits on /api/login and /api/activate
+  (generous, so a match-night peak is not blocked) and a strict
+  limit on failed admin-token attempts. 429 + Retry-After.
+- Customer passwords are encrypted at rest when PANEL_SECRET_KEY
+  is set (owner-generated, never in code/chat). Stdlib-only
+  authenticated encryption: ChaCha20 stream cipher with separate
+  HKDF-derived encryption/MAC keys, random 96-bit nonce per value,
+  HMAC-SHA256 encrypt-then-MAC, stored as enc:v1:<b64 nonce+ct+tag>.
+  Existing plaintext rows are migrated in place at startup.
+  If encrypted rows exist but the key is missing/wrong, the panel
+  fails closed with a clear error instead of serving garbage.
+  Without the key and with only plaintext rows it keeps working
+  (so adding the key is a safe, separate step), but new passwords
+  then stay plaintext until the key is set — set it before real use.
+- Admin-only GET /api/backup downloads a consistent SQLite copy;
+  automatic copies land in <db dir>/backups (on Railway: the
+  /data volume), keeping the newest PANEL_BACKUP_KEEP (default 7),
+  every PANEL_BACKUP_INTERVAL_HOURS (default 24).
 """
+import base64
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import struct
 import re
 import sqlite3
 import threading
@@ -31,7 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -81,6 +106,10 @@ label{display:block;margin-top:10px}.full{width:92%}
 <input id="cexp" type="date"></details>
 <button onclick="addCustomer()">Submit</button>
 <ul id="customers"></ul></div>
+
+<div class="card"><h2>النسخة الاحتياطية</h2>
+<small>نسخة من قاعدة البيانات (السيرفرات والزبناء). كلمات السر مشفرة إلا كان PANEL_SECRET_KEY مضبوط. كاينة حتى نسخ تلقائية يومية في مجلد backups.</small><br>
+<button class="bigbtn" onclick="downloadBackup()">نزل نسخة احتياطية</button></div>
 
 <div class="card"><h2>3) جرب الدخول باسم المستخدم وكلمة السر (بحال التطبيق)</h2>
 <input id="luser" placeholder="اسم المستخدم" dir="ltr">
@@ -151,8 +180,205 @@ async function testLogin(){const r=await fetch('/api/login',{method:'POST',heade
 async function testActivate(){const r=await fetch('/api/activate',{method:'POST',headers:{'Content-Type':'application/json'},
  body:JSON.stringify({device_address:$('taddr').value,device_key:$('tkey').value})});
  $('tout').textContent=JSON.stringify(await r.json(),null,2)}
+async function downloadBackup(){
+ const r=await fetch('/api/backup',{headers:{'Authorization':'Bearer '+tok()}});
+ if(!r.ok){$('msg').textContent='ما تنزلتش النسخة: '+r.status;return}
+ const blob=await r.blob(); const a=document.createElement('a');
+ a.href=URL.createObjectURL(blob); a.download='wadi4k-panel-backup.db'; a.click();
+ URL.revokeObjectURL(a.href); $('msg').textContent='تنزلت النسخة الاحتياطية ✓'}
 if(tok())load();
 </script></body></html>"""
+
+
+# --- password encryption at rest (stdlib only) ---------------------
+class PanelConfigError(RuntimeError):
+    pass
+
+
+def _panel_secret():
+    return os.environ.get("PANEL_SECRET_KEY", "").strip()
+
+
+def _derive_keys(secret):
+    master = hashlib.sha256(
+        b"wadi4k-panel-secret-v1\0" + secret.encode()).digest()
+    enc = hmac.new(master, b"enc", hashlib.sha256).digest()
+    mac = hmac.new(master, b"mac", hashlib.sha256).digest()
+    return enc, mac
+
+
+def _chacha20_block(key, counter, nonce):
+    consts = b"expand 32-byte k"
+    state = list(struct.unpack("<4I", consts) + struct.unpack("<8I", key)
+                 + (counter,) + struct.unpack("<3I", nonce))
+
+    def qr(x, a, b, c, d):
+        x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] ^= x[a]
+        x[d] = ((x[d] << 16) | (x[d] >> 16)) & 0xFFFFFFFF
+        x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] ^= x[c]
+        x[b] = ((x[b] << 12) | (x[b] >> 20)) & 0xFFFFFFFF
+        x[a] = (x[a] + x[b]) & 0xFFFFFFFF; x[d] ^= x[a]
+        x[d] = ((x[d] << 8) | (x[d] >> 24)) & 0xFFFFFFFF
+        x[c] = (x[c] + x[d]) & 0xFFFFFFFF; x[b] ^= x[c]
+        x[b] = ((x[b] << 7) | (x[b] >> 25)) & 0xFFFFFFFF
+
+    work = state[:]
+    for _ in range(10):
+        qr(work, 0, 4, 8, 12); qr(work, 1, 5, 9, 13)
+        qr(work, 2, 6, 10, 14); qr(work, 3, 7, 11, 15)
+        qr(work, 0, 5, 10, 15); qr(work, 1, 6, 11, 12)
+        qr(work, 2, 7, 8, 13); qr(work, 3, 4, 9, 14)
+    return struct.pack("<16I", *[((w + st) & 0xFFFFFFFF)
+                                  for w, st in zip(work, state)])
+
+
+def _chacha20_xor(key, nonce, data):
+    out = bytearray()
+    counter = 1
+    for i in range(0, len(data), 64):
+        block = _chacha20_block(key, counter, nonce)
+        chunk = data[i:i + 64]
+        out += bytes(a ^ b for a, b in zip(chunk, block))
+        counter += 1
+    return bytes(out)
+
+
+ENC_PREFIX = "enc:v1:"
+
+
+def encrypt_password(plain):
+    secret = _panel_secret()
+    if not secret or plain.startswith(ENC_PREFIX):
+        return plain
+    enc_key, mac_key = _derive_keys(secret)
+    nonce = secrets.token_bytes(12)
+    ct = _chacha20_xor(enc_key, nonce, plain.encode())
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    return ENC_PREFIX + base64.b64encode(nonce + ct + tag).decode()
+
+
+def decrypt_password(stored):
+    if not stored.startswith(ENC_PREFIX):
+        return stored
+    secret = _panel_secret()
+    if not secret:
+        raise PanelConfigError(
+            "PANEL_SECRET_KEY is missing but encrypted customer "
+            "passwords exist. Set the original PANEL_SECRET_KEY in "
+            "Railway variables and redeploy; nothing was changed.")
+    try:
+        raw = base64.b64decode(stored[len(ENC_PREFIX):], validate=True)
+        nonce, ct, tag = raw[:12], raw[12:-32], raw[-32:]
+    except Exception:
+        raise PanelConfigError("stored encrypted password is corrupt")
+    enc_key, mac_key = _derive_keys(secret)
+    expected = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise PanelConfigError(
+            "PANEL_SECRET_KEY does not match the encrypted customer "
+            "passwords. Restore the original key; nothing was changed.")
+    return _chacha20_xor(enc_key, nonce, ct).decode()
+
+
+def _migrate_passwords(conn):
+    rows = conn.execute("SELECT id,password FROM customers").fetchall()
+    encrypted = [r for r in rows if str(r[1]).startswith(ENC_PREFIX)]
+    if encrypted:
+        # Fail closed, clearly, before serving anything.
+        decrypt_password(encrypted[0][1])
+    if not _panel_secret():
+        return
+    for row_id, password in rows:
+        if not str(password).startswith(ENC_PREFIX):
+            conn.execute("UPDATE customers SET password=? WHERE id=?",
+                         (encrypt_password(str(password)), row_id))
+    conn.commit()
+
+
+# --- per-IP rate limiting (in memory) ------------------------------
+_rate_hits = {}
+_rate_lock = threading.Lock()
+# Generous for real customers (shared NAT / match peak), strict
+# only where guessing is the threat: failed admin tokens.
+RATE_LIMITS = {
+    "login": (120, 60),       # 120 / minute / IP
+    "activate": (120, 60),    # 120 / minute / IP
+    "admin_fail": (10, 300),  # 10 failed / 5 minutes / IP
+}
+
+
+def rate_check(bucket, ip):
+    """Return Retry-After seconds if limited, else 0. Records hit."""
+    limit, window = RATE_LIMITS[bucket]
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get((bucket, ip), [])
+                if now - t < window]
+        if len(hits) >= limit:
+            _rate_hits[(bucket, ip)] = hits
+            return max(1, int(window - (now - hits[0])) + 1)
+        hits.append(now)
+        _rate_hits[(bucket, ip)] = hits
+        return 0
+
+
+def rate_peek(bucket, ip):
+    """Retry-After if already limited, without recording a hit."""
+    limit, window = RATE_LIMITS[bucket]
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get((bucket, ip), [])
+                if now - t < window]
+        if len(hits) >= limit:
+            return max(1, int(window - (now - hits[0])) + 1)
+        return 0
+
+
+# --- backups --------------------------------------------------------
+def backup_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(DB_PATH)),
+                        "backups")
+
+
+def make_backup():
+    """Consistent SQLite copy via the backup API; prune old ones."""
+    os.makedirs(backup_dir(), exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest_path = os.path.join(backup_dir(), f"panel-{stamp}.db")
+    src = sqlite3.connect(DB_PATH)
+    try:
+        dest = sqlite3.connect(dest_path)
+        try:
+            src.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        src.close()
+    try:
+        keep = max(1, int(os.environ.get("PANEL_BACKUP_KEEP", "7")))
+    except ValueError:
+        keep = 7
+    files = sorted(f for f in os.listdir(backup_dir())
+                   if f.startswith("panel-") and f.endswith(".db"))
+    for old in files[:-keep]:
+        try:
+            os.remove(os.path.join(backup_dir(), old))
+        except OSError:
+            pass
+    return dest_path
+
+
+def _backup_loop():
+    try:
+        hours = float(os.environ.get("PANEL_BACKUP_INTERVAL_HOURS", "24"))
+    except ValueError:
+        hours = 24
+    while True:
+        time.sleep(max(60, hours * 3600))
+        try:
+            make_backup()
+        except Exception:
+            pass
 
 
 def db():
@@ -172,6 +398,7 @@ def db():
         conn.execute("ALTER TABLE customers ADD COLUMN parental_pin "
                      "TEXT NOT NULL DEFAULT '0000'")
     conn.commit()
+    _migrate_passwords(conn)
     return conn
 
 
@@ -185,20 +412,6 @@ def norm_address(value):
 
 
 # --- username/password login: try every panel server link -----------
-_login_hits = {}
-_login_lock = threading.Lock()
-
-def login_rate_limited(ip, limit=20, window=60):
-    """Basic brake so /api/login cannot be used to guess passwords
-    across all the owner's servers at speed."""
-    now = time.time()
-    with _login_lock:
-        hits = [t for t in _login_hits.get(ip, []) if now - t < window]
-        hits.append(now)
-        _login_hits[ip] = hits
-        return len(hits) > limit
-
-
 def parse_exp_ms(raw):
     """Xtream exp_date: epoch s/ms or a date string -> epoch ms."""
     if raw is None:
@@ -216,7 +429,7 @@ def parse_exp_ms(raw):
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
         try:
-            from datetime import datetime, timezone
+            from datetime import date, datetime, timezonetime, timezone
             return int(datetime.strptime(text, fmt)
                        .replace(tzinfo=timezone.utc).timestamp() * 1000)
         except ValueError:
@@ -337,9 +550,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send_json(self, code, obj):
+    def send_json(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, str(v))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
@@ -355,12 +570,50 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def is_admin(self):
-        return bool(ADMIN_TOKEN) and self.headers.get("Authorization") == f"Bearer {ADMIN_TOKEN}"
+        token = os.environ.get("ADMIN_TOKEN", "")
+        return bool(token) and hmac.compare_digest(
+            self.headers.get("Authorization") or "", f"Bearer {token}")
+
+    def client_ip(self):
+        return (self.headers.get("X-Forwarded-For") or
+                self.client_address[0]).split(",")[0].strip()
+
+    def admin_guard(self):
+        """True if admin; else sends 401/429 and returns False.
+        Failed token attempts are strictly rate limited per IP."""
+        retry = rate_peek("admin_fail", self.client_ip())
+        if retry:
+            self.send_json(429, {"ok": False,
+                "error": "too many failed attempts, wait and retry",
+                "error_ar": "محاولات فاشلة كثيرة، تسنى وعاود"},
+                {"Retry-After": retry})
+            return False
+        if self.is_admin():
+            return True
+        rate_check("admin_fail", self.client_ip())
+        self.send_json(401, {"error": "unauthorized"})
+        return False
+
+    def rate_reply(self, bucket):
+        retry = rate_check(bucket, self.client_ip())
+        if retry:
+            self.send_json(429, {"ok": False,
+                "error": "too many attempts, wait and retry",
+                "error_ar": "محاولات كثيرة، تسنى شوية وعاود"},
+                {"Retry-After": retry})
+            return True
+        return False
 
     def do_OPTIONS(self):
         self.send_json(204, {})
 
     def do_GET(self):
+        try:
+            self._do_GET()
+        except PanelConfigError as exc:
+            self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def _do_GET(self):
         path = urlparse(self.path).path
         if path == "/":
             body = ADMIN_HTML.encode()
@@ -391,8 +644,23 @@ class Handler(BaseHTTPRequestHandler):
                 "apkUrl": apk_url,
                 "notes": os.environ.get("APP_UPDATE_NOTES", "").strip(),
             })
-        if not self.is_admin():
-            return self.send_json(401, {"error": "unauthorized"})
+        if not self.admin_guard():
+            return
+        if path == "/api/backup":
+            # Admin-only download of a consistent DB copy. Passwords
+            # inside are encrypted when PANEL_SECRET_KEY is set.
+            db().close()
+            backup_path = make_backup()
+            with open(backup_path, "rb") as fh:
+                body = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition",
+                f'attachment; filename="{os.path.basename(backup_path)}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         conn = db()
         if path == "/api/servers":
             rows = [dict(r) for r in conn.execute("SELECT * FROM servers ORDER BY id")]
@@ -407,6 +675,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        try:
+            self._do_POST()
+        except PanelConfigError as exc:
+            self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def _do_POST(self):
         path = urlparse(self.path).path
         data = self.read_json()
         conn = db()
@@ -420,11 +694,8 @@ class Handler(BaseHTTPRequestHandler):
             # Behind the hosting proxy every request shares one
             # socket IP, so key the brake on the forwarded client
             # IP; the owner's own test-login (admin token) is exempt.
-            client_ip = (self.headers.get("X-Forwarded-For") or
-                         self.client_address[0]).split(",")[0].strip()
-            if not self.is_admin() and login_rate_limited(client_ip):
-                return self.send_json(429, {"ok": False,
-                    "error": "too many attempts, wait a minute"})
+            if not self.is_admin() and self.rate_reply("login"):
+                return
             servers = [dict(r) for r in conn.execute(
                 "SELECT * FROM servers ORDER BY id")]
             # If this username belongs to a customer whose server
@@ -459,6 +730,8 @@ class Handler(BaseHTTPRequestHandler):
                 "error": "playlist is not working"})
 
         if path == "/api/activate":
+            if self.rate_reply("activate"):
+                return
             address = norm_address(data.get("device_address"))
             key = str(data.get("device_key") or "").strip()
             if not address or not key:
@@ -484,13 +757,13 @@ class Handler(BaseHTTPRequestHandler):
                 "server_name": row["server_name"],
                 "server": row["server_url"],
                 "username": row["username"],
-                "password": row["password"],
+                "password": decrypt_password(row["password"]),
                 "expires_at": row["expires_at"],
                 "parental_pin": row["parental_pin"] or "0000",
             }})
 
-        if not self.is_admin():
-            return self.send_json(401, {"error": "unauthorized"})
+        if not self.admin_guard():
+            return
 
         if path == "/api/servers":
             name = str(data.get("name") or "").strip()
@@ -529,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
                      password=excluded.password, expires_at=excluded.expires_at,
                      parental_pin=excluded.parental_pin, active=1""",
                 (name or username, address, key, int(data["server_id"]), username,
-                 password, str(data.get("expires_at") or "") or None, pin))
+                 encrypt_password(password), str(data.get("expires_at") or "") or None, pin))
             conn.commit()
             return self.send_json(201, {"ok": True, "id": cur.lastrowid})
 
@@ -569,8 +842,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "not found"})
 
     def do_DELETE(self):
-        if not self.is_admin():
-            return self.send_json(401, {"error": "unauthorized"})
+        try:
+            self._do_DELETE()
+        except PanelConfigError as exc:
+            self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def _do_DELETE(self):
+        if not self.admin_guard():
+            return
         path = urlparse(self.path).path
         conn = db()
         m = re.fullmatch(r"/api/(servers|customers)/(\d+)", path)
@@ -582,6 +861,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    db().close()
+    try:
+        db().close()
+    except PanelConfigError as exc:
+        # Stay up so the error is visible (500 with the reason on
+        # DB endpoints) instead of a silent crash loop.
+        print(f"PANEL CONFIG ERROR: {exc}")
+    threading.Thread(target=_backup_loop, daemon=True).start()
     print(f"WADI 4K panel on http://0.0.0.0:{PORT}  (admin token from ADMIN_TOKEN env)")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
