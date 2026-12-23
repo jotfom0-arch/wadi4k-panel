@@ -7,10 +7,14 @@ Two ways in, both hiding the server link from the customer:
    /api/activate and receives that device's playlist config.
 2. Username/password method: admin only keeps the server list
    (name + URL). The customer types username + password in the app;
-   the app POSTs them to /api/login, the panel tries each server
-   link until one accepts the account, and returns that server
-   (its panel name is what the playlist card shows). Credentials
-   are never stored or logged by /api/login.
+   the app POSTs only the username to /api/login-servers, receives
+   the named server links, and probes them itself from the device
+   (like other players) until one accepts the account — some hosts
+   refuse the panel's datacenter IP but answer the customer's
+   phone. The accepting server's panel name is what the playlist
+   card shows; links are never shown in the app UI. The legacy
+   /api/login (panel-side probing) stays for older app versions.
+   Credentials are never stored or logged by either endpoint.
 
 No third-party dependencies: Python 3 standard library + SQLite.
 Set ADMIN_TOKEN in the environment before any real deployment.
@@ -89,7 +93,7 @@ label{display:block;margin-top:10px}.full{width:92%}
 <button onclick="saveToken()">دخول</button> <small id="msg"></small></div>
 
 <div class="card"><h2>1) DNS</h2>
-<small>كل سيرفر عندو الاسم (Title) والرابط (DNS) ديالو. الزبون كيدخل غير اسم المستخدم وكلمة السر في التطبيق، والبانيل كيجرب الروابط حتى يلقى السيرفر الصحيح، والاسم اللي هنا هو اللي كيطلع في بطاقة الاشتراك. إلا زدتي سيرفر بنفس الاسم، الرابط ديالو كيتبدل.</small><br>
+<small>كل سيرفر عندو الاسم (Title) والرابط (DNS) ديالو. الزبون كيدخل غير اسم المستخدم وكلمة السر في التطبيق، والتطبيق كيجرب الروابط بنفسو من الهاتف حتى يلقى السيرفر الصحيح، والاسم اللي هنا هو اللي كيطلع في بطاقة الاشتراك بلا ما يبان الرابط. إلا زدتي سيرفر بنفس الاسم، الرابط ديالو كيتبدل.</small><br>
 <input id="sname" placeholder="Title">
 <input id="surl" placeholder="DNS http://server.example:80" style="width:300px" dir="ltr">
 <button onclick="addServer()">زيد السيرفر</button>
@@ -701,7 +705,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/api/health":
-            return self.send_json(200, {"ok": True, "service": "wadi4k-panel"})
+            return self.send_json(200, {"ok": True, "service": "wadi4k-panel",
+                                        "panel_version": "2026-12-23-client-probe",
+                                        "login_mode": "client-probe"})
         if path == "/api/app-version":
             # Public update manifest read by the app's
             # تحديث الآن card. Owner sets the env vars in Railway
@@ -762,6 +768,32 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         data = self.read_json()
         conn = db()
+
+        if path == "/api/login-servers":
+            # Client-probe login (app v3.16+): the panel only hands
+            # over its named server links, assigned server first;
+            # the app probes them from the customer's own IP, so a
+            # host that blocks this panel's datacenter IP still
+            # answers the phone like it answers other players.
+            # Only the username is sent (for assigned ordering);
+            # the password never reaches the panel in this flow.
+            username = str(data.get("username") or "").strip()
+            if not username:
+                return self.send_json(400, {"ok": False,
+                    "error": "username required"})
+            if not self.is_admin() and self.rate_reply("login"):
+                return
+            servers = [dict(r) for r in conn.execute(
+                "SELECT * FROM servers ORDER BY id")]
+            assigned = [r["server_id"] for r in conn.execute(
+                "SELECT server_id FROM customers WHERE username=?",
+                (username,))]
+            if assigned:
+                servers.sort(key=lambda sv: 0 if sv["id"] in assigned else 1)
+            return self.send_json(200, {"ok": True, "servers": [
+                {"name": sv["name"],
+                 "url": normalize_server_url(sv["url"]) or sv["url"]}
+                for sv in servers]})
 
         if path == "/api/login":
             username = str(data.get("username") or "").strip()
