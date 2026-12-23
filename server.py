@@ -55,7 +55,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -429,7 +429,7 @@ def parse_exp_ms(raw):
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
         try:
-            from datetime import date, datetime, timezonetime, timezone
+            from datetime import datetime, timezone
             return int(datetime.strptime(text, fmt)
                        .replace(tzinfo=timezone.utc).timestamp() * 1000)
         except ValueError:
@@ -495,7 +495,7 @@ def classify_user_info(ui, now_ms=None):
     return "active"
 
 
-def probe_server(server, username, password, timeout=3):
+def probe_server(server, username, password, timeout=6):
     """Ask one Xtream server about this account. Returns
     (state, server, exp_raw); state adds 'unreachable' when the
     server gave no user_info at all (wrong/dead link). Mirrors the
@@ -510,7 +510,7 @@ def probe_server(server, username, password, timeout=3):
         try:
             req = urllib.request.Request(
                 f"{base}/{endpoint}?{query}",
-                headers={"User-Agent": "WADGO/2.0",
+                headers={"User-Agent": "Wadi4K/3.13 (Android)",
                          "Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read(65536).decode("utf-8", "replace")
@@ -518,33 +518,50 @@ def probe_server(server, username, password, timeout=3):
             ui = data.get("user_info") or (data.get("data") or {}).get("user_info")
             if isinstance(ui, dict):
                 return classify_user_info(ui), server, ui.get("exp_date")
+        except urllib.error.HTTPError:
+            continue  # host answered; the other endpoint may work
         except Exception:
-            pass
+            # Timeout / DNS / connection failure: the same host
+            # will not answer on the second endpoint either, and
+            # waiting for it doubled every dead server's delay —
+            # that pushed /api/login past the app's timeout, so a
+            # correct account got 'Playlist is not working'.
+            return "unreachable", server, None
     return "unreachable", server, None
 
 
-def find_server(servers, username, password):
-    """Try all server links in parallel. An active account wins;
-    else an expired one (true message). 'invalid' (incorrect
-    username or password) is only returned when EVERY server
-    answered and rejected the account: if any server gave no
-    answer, the correct host may be that silent one, so the true
-    message is 'playlist is not working', never incorrect
-    credentials."""
+def find_server(servers, username, password, deadline=12):
+    """Try all server links in parallel and answer as soon as one
+    accepts the account — dead/slow hosts must never hold a correct
+    login hostage. 'invalid' (incorrect username or password) only
+    when EVERY server answered and rejected; any silent server
+    means the true message is 'playlist is not working'. Overall
+    deadline bounds the answer well inside the app's timeout."""
     if not servers:
         return "unreachable", None, None
-    with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
-        results = list(pool.map(
-            lambda sv: probe_server(sv, username, password), servers))
-    for wanted in ("active", "expired"):
+    results = []
+    pool = ThreadPoolExecutor(max_workers=min(32, len(servers)))
+    futures = [pool.submit(probe_server, sv, username, password)
+               for sv in servers]
+    try:
+        for fut in as_completed(futures, timeout=deadline):
+            state, server, exp_raw = fut.result()
+            if state == "active":
+                return state, server, exp_raw
+            results.append((state, server, exp_raw))
+    except FuturesTimeout:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for wanted in ("expired",):
         for state, server, exp_raw in results:
             if state == wanted:
                 return state, server, exp_raw
-    if all(state == "invalid" for state, _, _ in results):
+    if len(results) == len(servers) and all(
+            state == "invalid" for state, _, _ in results):
         state, server, exp_raw = results[0]
         return state, server, exp_raw
     return "unreachable", None, None
-
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
