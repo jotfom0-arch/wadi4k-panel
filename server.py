@@ -42,6 +42,7 @@ Hardening:
   every PANEL_BACKUP_INTERVAL_HOURS (default 24).
 """
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -468,13 +469,14 @@ def normalize_server_url(raw):
     return f"{parts.scheme}://{netloc}{path}"
 
 
-def classify_user_info(ui, now_ms=None):
+def classify_user_info(ui, now_ms=None, username=None):
     """One server's user_info -> 'active' | 'expired' | 'invalid' |
-    'blocked'. Mirrors the app: a status the server calls Expired
-    counts at once; a date-only expiry stays valid through that
-    day. Banned/disabled is NOT wrong credentials — the account
-    exists but is blocked, so it must never be reported as an
-    incorrect username/password. Trial accounts are active."""
+    'blocked'. A server that says auth=1 has accepted the account,
+    whatever label it puts in status (Active/Trial/Premium/...):
+    only expired/blocked override that. Some panels omit auth but
+    echo the exact username with an active status — that is also
+    an acceptance. auth=0 is always a rejection, even when the
+    panel echoes the username back."""
     now_ms = now_ms or int(time.time() * 1000)
     status = str(ui.get("status") or "").strip()
     low = status.lower()
@@ -486,51 +488,110 @@ def classify_user_info(ui, now_ms=None):
             return "expired"
         if exp_ms < now_ms - 24 * 3600 * 1000:
             return "expired"
-    if str(ui.get("auth")).strip().lower() not in ("1", "true"):
-        return "invalid"
     if low in ("banned", "disabled", "suspended", "blocked"):
         return "blocked"
-    if status and low not in ("active", "trial"):
+    auth = str(ui.get("auth")).strip().lower()
+    if auth in ("1", "true", "1.0"):
+        return "active"
+    if auth in ("0", "false", "0.0"):
         return "invalid"
-    return "active"
+    returned = str(ui.get("username") or "").strip()
+    if (username and returned.lower() == username.strip().lower()
+            and low in ("", "active", "trial", "enabled", "ok")):
+        return "active"
+    return "invalid"
 
 
-def probe_server(server, username, password, timeout=6):
+def _parse_xtream_body(raw, content_encoding=""):
+    """JSON from a panel reply the way the app reads it: gzip
+    bodies decompressed, BOM / stray bytes before the JSON cut
+    away. Returns the dict or None."""
+    if "gzip" in (content_encoding or "").lower():
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+    body = raw.decode("utf-8", "replace").strip().lstrip("\ufeff").strip()
+    start = min([i for i in (body.find("{"), body.find("[")) if i >= 0],
+                default=-1)
+    if start < 0:
+        return None
+    try:
+        data = json.loads(body[start:])
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def probe_server(server, username, password, timeout=12, budget=26):
     """Ask one Xtream server about this account. Returns
     (state, server, exp_raw); state adds 'unreachable' when the
-    server gave no user_info at all (wrong/dead link). Mirrors the
-    app's own direct check — same User-Agent, player_api.php first
-    then panel_api.php — because some hosts answer the app but
-    block or 404 a different-looking probe, and that used to turn
-    a correct account into 'incorrect username or password'."""
+    server gave no user_info at all. The host is known-good in
+    other players, so the probe must look like the app's own
+    direct check and be patient: same User-Agent, %20 encoding
+    (not +), gzip/BOM-tolerant parsing, JSON read even on an
+    HTTP error status, one retry on a transient failure, and a
+    second try with a browser-like User-Agent when the first is
+    refused (some hosts block unknown agents). Per-attempt
+    timeout and total budget keep the whole /api/login answer
+    inside the app's 35s timeout."""
     base = normalize_server_url(server["url"]) or server["url"].rstrip("/")
-    query = urllib.parse.urlencode({"username": username,
-                                    "password": password})
-    for endpoint in ("player_api.php", "panel_api.php"):
+    query = urllib.parse.urlencode(
+        {"username": username, "password": password},
+        quote_via=urllib.parse.quote)
+    deadline = time.time() + budget
+    attempts = [
+        ("player_api.php", "Wadi4K/3.15 (Android)"),
+        ("player_api.php",
+         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"),
+        ("panel_api.php", "Wadi4K/3.15 (Android)"),
+    ]
+    answered = False
+    for endpoint, ua in attempts:
+        remaining = deadline - time.time()
+        if remaining <= 1:
+            break
         try:
             req = urllib.request.Request(
                 f"{base}/{endpoint}?{query}",
-                headers={"User-Agent": "Wadi4K/3.13 (Android)",
-                         "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read(65536).decode("utf-8", "replace")
-            data = json.loads(body)
-            ui = data.get("user_info") or (data.get("data") or {}).get("user_info")
-            if isinstance(ui, dict):
-                return classify_user_info(ui), server, ui.get("exp_date")
-        except urllib.error.HTTPError:
-            continue  # host answered; the other endpoint may work
+                headers={"User-Agent": ua,
+                         "Accept": "application/json",
+                         "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(
+                    req, timeout=min(timeout, remaining)) as resp:
+                raw = resp.read(262144)
+                enc = resp.headers.get("Content-Encoding", "")
+            data = _parse_xtream_body(raw, enc)
+        except urllib.error.HTTPError as exc:
+            # Host answered with an error status; some panels put
+            # the user_info JSON in that body anyway.
+            answered = True
+            try:
+                data = _parse_xtream_body(
+                    exc.read(262144),
+                    exc.headers.get("Content-Encoding", "")
+                    if exc.headers else "")
+            except Exception:
+                data = None
+            if data is None:
+                continue
         except Exception:
-            # Timeout / DNS / connection failure: the same host
-            # will not answer on the second endpoint either, and
-            # waiting for it doubled every dead server's delay —
-            # that pushed /api/login past the app's timeout, so a
-            # correct account got 'Playlist is not working'.
-            return "unreachable", server, None
+            # Timeout / DNS / connection failure: retry once with
+            # the next attempt shape while budget remains, instead
+            # of giving up on a slow-but-working host.
+            continue
+        if isinstance(data, dict):
+            ui = data.get("user_info") or \
+                (data.get("data") or {}).get("user_info")
+            if isinstance(ui, dict) and ui:
+                return (classify_user_info(ui, username=username),
+                        server, ui.get("exp_date"))
+            answered = True
     return "unreachable", server, None
 
 
-def find_server(servers, username, password, deadline=12):
+def find_server(servers, username, password, deadline=28):
     """Try all server links in parallel and answer as soon as one
     accepts the account — dead/slow hosts must never hold a correct
     login hostage. 'invalid' (incorrect username or password) only
@@ -704,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/login":
             username = str(data.get("username") or "").strip()
-            password = str(data.get("password") or "")
+            password = str(data.get("password") or "").strip()
             if not username or not password:
                 return self.send_json(400, {"ok": False,
                     "error": "username and password required"})
