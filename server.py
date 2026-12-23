@@ -40,6 +40,9 @@ Hardening:
   Without the key and with only plaintext rows it keeps working
   (so adding the key is a safe, separate step), but new passwords
   then stay plaintext until the key is set — set it before real use.
+- Match-night load: the listen backlog holds 512 pending
+  connections, and schema creation + password migration run once
+  at startup instead of on every request.
 - Admin-only GET /api/backup downloads a consistent SQLite copy;
   automatic copies land in <db dir>/backups (on Railway: the
   /data volume), keeping the newest PANEL_BACKUP_KEEP (default 7),
@@ -386,9 +389,18 @@ def _backup_loop():
             pass
 
 
-def db():
+_db_init_lock = threading.Lock()
+_db_initialized_key = None
+_db_init_error = None
+
+
+def _connect_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _initialize_db(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS servers(
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS customers(
@@ -404,7 +416,41 @@ def db():
                      "TEXT NOT NULL DEFAULT '0000'")
     conn.commit()
     _migrate_passwords(conn)
-    return conn
+
+
+def db():
+    """Open a request connection.
+
+    Schema creation and password migration are startup work, not
+    per-request work: doing them on every login/activate made a
+    match-night burst serialize on SQLite (and re-read every
+    customer password). They now run exactly once per DB path +
+    secret configuration, guarded so concurrent first requests
+    cannot initialize twice. A configuration error is remembered
+    and re-raised, preserving the fail-closed behaviour until the
+    panel is redeployed with the corrected environment.
+    """
+    global _db_initialized_key, _db_init_error
+    secret = _panel_secret()
+    key = (os.path.abspath(DB_PATH),
+           hashlib.sha256(secret.encode()).digest() if secret else None)
+    if _db_initialized_key != key:
+        with _db_init_lock:
+            if _db_initialized_key != key:
+                conn = _connect_db()
+                try:
+                    _initialize_db(conn)
+                except Exception as exc:
+                    _db_init_error = exc
+                    _db_initialized_key = key
+                    conn.close()
+                    raise
+                _db_init_error = None
+                _db_initialized_key = key
+                conn.close()
+    if _db_init_error is not None:
+        raise _db_init_error
+    return _connect_db()
 
 
 def norm_address(value):
@@ -706,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             return self.send_json(200, {"ok": True, "service": "wadi4k-panel",
-                                        "panel_version": "2026-12-23-client-probe",
+                                        "panel_version": "2026-12-23-load-fix",
                                         "login_mode": "client-probe"})
         if path == "/api/app-version":
             # Public update manifest read by the app's
@@ -970,6 +1016,19 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, {"ok": True})
 
 
+class PanelHTTPServer(ThreadingHTTPServer):
+    """Threaded panel server sized for a match-night burst.
+
+    ThreadingHTTPServer inherits socketserver's default listen
+    backlog of only 5 pending connections; when hundreds of
+    customers enter in the same second, the excess connections
+    were reset before a handler thread could accept them. A
+    512-deep backlog queues the burst instead of dropping it.
+    """
+    daemon_threads = True
+    request_queue_size = 512
+
+
 if __name__ == "__main__":
     try:
         db().close()
@@ -979,4 +1038,4 @@ if __name__ == "__main__":
         print(f"PANEL CONFIG ERROR: {exc}")
     threading.Thread(target=_backup_loop, daemon=True).start()
     print(f"WADI 4K panel on http://0.0.0.0:{PORT}  (admin token from ADMIN_TOKEN env)")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    PanelHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
